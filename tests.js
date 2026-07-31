@@ -1,13 +1,65 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const { spawn } = require('node:child_process');
 const fs = require('node:fs');
+const net = require('node:net');
 const path = require('node:path');
 
 process.env.FINANCE_DB_PATH = ':memory:';
 process.env.BACKUP_DIR = path.join(__dirname, '.test-backups');
+process.env.MONEY_TRACKER_DISABLE_LISTEN = 'true';
 
 const { app, db, refreshRates } = require('./server');
+
+async function verifyHostingerStartup() {
+  const probe = net.createServer();
+  await new Promise((resolve, reject) => probe.listen(0, '127.0.0.1', resolve).once('error', reject));
+  const port = probe.address().port;
+  await new Promise(resolve => probe.close(resolve));
+
+  await new Promise((resolve, reject) => {
+    const startedAt = Date.now();
+    const child = spawn(process.execPath, ['-e', "require('./server')"], {
+      cwd: __dirname,
+      env: {
+        ...process.env,
+        PORT: String(port),
+        FINANCE_DB_PATH: ':memory:',
+        MONEY_TRACKER_DISABLE_LISTEN: 'false'
+      },
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    let stderr = '';
+    let finished = false;
+    const timer = setTimeout(() => finish(new Error('Hostinger-style startup exceeded 3 seconds.')), 3000);
+
+    function finish(error) {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      child.kill();
+      error ? reject(error) : resolve();
+    }
+
+    child.stderr.on('data', chunk => { stderr += chunk.toString(); });
+    child.once('error', finish);
+    child.once('exit', code => {
+      if (!finished) finish(new Error(`Deployment process exited early (${code}): ${stderr}`));
+    });
+    child.stdout.on('data', async chunk => {
+      if (finished || !chunk.toString().includes('running on port')) return;
+      try {
+        const response = await fetch(`http://127.0.0.1:${port}/api/months`);
+        assert.equal(response.status, 200);
+        assert.ok(Date.now() - startedAt < 3000);
+        finish();
+      } catch (error) {
+        finish(error);
+      }
+    });
+  });
+}
 
 async function run() {
   const server = app.listen(0);
@@ -123,8 +175,11 @@ async function run() {
       assert.ok(result.response.ok, endpoint + ' should return 200');
     }
 
+    await verifyHostingerStartup();
+
     console.log('PASS: frontend parses and required GET endpoints respond');
     console.log('PASS: scenarios 1-7, linked-category guard, JSON/CSV export, PWA syntax');
+    console.log('PASS: Hostinger-style module startup listens within 3 seconds');
   } finally {
     await new Promise(resolve => server.close(resolve));
     db.close();

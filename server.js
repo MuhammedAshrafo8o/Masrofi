@@ -1404,8 +1404,10 @@ app.use((error, req, res, next) => {
   res.status(error.status || 500).json({ error: error.status ? error.message : 'حدث خطأ غير متوقع.', details: error.details });
 });
 
-if (require.main === module) {
-  app.listen(PORT, () => console.log(`My Money Tracker is running on http://localhost:${PORT}`));
-}
+// Hostinger loads the entry file as a module, so listening cannot be guarded by
+// `require.main === module`. Tests explicitly disable this automatic listener.
+const server = process.env.MONEY_TRACKER_DISABLE_LISTEN === 'true'
+  ? null
+  : app.listen(PORT, '0.0.0.0', () => console.log(`My Money Tracker is running on port ${PORT}`));
 
-module.exports = { app, db, dashboardData, wealthData, refreshRates };
+module.exports = { app, db, server, dashboardData, wealthData, refreshRates };
