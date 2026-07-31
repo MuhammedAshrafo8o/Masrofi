@@ -2,6 +2,7 @@
 
 const express = require('express');
 const Database = require('better-sqlite3');
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 
@@ -629,6 +630,32 @@ function wealthData() {
   return { totalWealthEgp: activeAssets.reduce((sum, item) => sum + item.valueEgp, 0), assets, groups, rates: state };
 }
 
+const wealthPinAttempts = new Map();
+
+app.post('/api/wealth/unlock', (req, res) => {
+  const expectedPin = String(process.env.WEALTH_PIN || '');
+  if (!expectedPin) throw apiError(503, 'الرقم السري للثروة غير مُعدّ على السيرفر.');
+  const submittedPin = String(req.body?.pin || '').trim();
+  if (!/^\d{4,12}$/.test(submittedPin)) throw apiError(400, 'أدخل رقمًا سريًا صحيحًا.');
+
+  const attemptKey = req.ip || 'local';
+  const now = Date.now();
+  let record = wealthPinAttempts.get(attemptKey) || { count: 0, resetAt: now + 5 * 60_000 };
+  if (now > record.resetAt) record = { count: 0, resetAt: now + 5 * 60_000 };
+  if (record.count >= 5) throw apiError(429, 'محاولات كثيرة. جرّب مرة أخرى بعد 5 دقائق.');
+
+  const submittedBuffer = Buffer.from(submittedPin);
+  const expectedBuffer = Buffer.from(expectedPin);
+  const matches = submittedBuffer.length === expectedBuffer.length && crypto.timingSafeEqual(submittedBuffer, expectedBuffer);
+  if (!matches) {
+    record.count += 1;
+    wealthPinAttempts.set(attemptKey, record);
+    throw apiError(401, 'الرقم السري غير صحيح.');
+  }
+  wealthPinAttempts.delete(attemptKey);
+  res.json({ unlocked: true });
+});
+
 app.get('/api/wealth', (req, res) => res.json(wealthData()));
 
 app.post('/api/wealth/assets', (req, res) => {
@@ -949,9 +976,14 @@ const INDEX_HTML = String.raw`<!doctype html>
     input,select,textarea { width:100%; min-width:0; min-height:46px; border:1px solid var(--border); background:var(--surface); border-radius:12px; padding:9px 11px; outline:none; }
     textarea { min-height:80px; resize:vertical; }
     input:focus,select:focus,textarea:focus { border-color:var(--brand); box-shadow:0 0 0 3px color-mix(in srgb,var(--brand) 15%,transparent); }
-    .wealth-hero { text-align:center; padding:24px 15px; background:linear-gradient(145deg,var(--brand-2),var(--surface)); }
+    .wealth-hero { text-align:center; padding:24px 15px; background:linear-gradient(145deg,var(--brand-2),var(--surface)); position:relative; }
     .wealth-hero span { color:var(--muted); }
     .wealth-hero strong { display:block; font-size:32px; margin:5px 0; }
+    .wealth-privacy-btn { position:absolute; top:12px; left:12px; font-size:20px; background:color-mix(in srgb,var(--surface) 76%,transparent); }
+    .wealth-sensitive,#wealth-root .legend-item b,#wealth-root .asset-info p { transition:filter .2s ease,opacity .2s ease; }
+    #wealth-root.wealth-locked .wealth-sensitive,
+    #wealth-root.wealth-locked .legend-item b,
+    #wealth-root.wealth-locked .asset-info p { filter:blur(8px); user-select:none; pointer-events:none; opacity:.72; }
     .rates-line { display:flex; justify-content:center; flex-wrap:wrap; gap:7px 14px; font-size:12px; color:var(--muted); }
     .badge { display:inline-flex; align-items:center; gap:5px; border-radius:999px; padding:4px 9px; background:var(--surface-2); color:var(--muted); font-size:11px; }
     .badge.on { color:var(--green); background:color-mix(in srgb,var(--green) 13%,var(--surface)); }
@@ -1169,6 +1201,14 @@ const INDEX_HTML = String.raw`<!doctype html>
     <button class="danger-btn" style="width:100%;margin-top:10px" id="delete-category-transactions">حذف البند والمصروفات</button>
   </div></div>
 
+  <div class="modal-backdrop" id="wealth-pin-modal"><div class="sheet confirm-box">
+    <div class="sheet-handle"></div><div class="confirm-icon">👁</div><h2>إظهار أرقام الثروة</h2><p>اكتب الرقم السري علشان تكشف الأرقام.</p>
+    <form id="wealth-pin-form">
+      <label class="field">الرقم السري<input type="password" id="wealth-pin-input" inputmode="numeric" pattern="[0-9]*" minlength="4" maxlength="12" autocomplete="off" required style="text-align:center;font-size:22px;letter-spacing:5px"></label>
+      <div class="form-actions"><button class="primary-btn">إظهار الأرقام</button><button type="button" class="ghost-btn close-modal">إلغاء</button></div>
+    </form>
+  </div></div>
+
   <div class="modal-backdrop" id="confirm-modal"><div class="sheet confirm-box">
     <div class="sheet-handle"></div><div class="confirm-icon">⚠</div><h2 id="confirm-title">تأكيد</h2><p id="confirm-message"></p>
     <div id="confirm-extra"></div>
@@ -1183,7 +1223,7 @@ const INDEX_HTML = String.raw`<!doctype html>
     var state = {
       activeMonth: localStorage.getItem('money-active-month') || monthKey(new Date()),
       page: 'dashboard', dashboard: null, transactions: [], wealth: null, settings: {},
-      categoryToDelete: null, confirmCallback: null, loadingCount: 0
+      categoryToDelete: null, confirmCallback: null, loadingCount: 0, wealthUnlocked: false
     };
     var colors = ['#176b5b','#e2ad43','#4a82c2','#a960b4','#d8664c','#55a6a1','#7a8b55','#df86a4'];
 
@@ -1333,10 +1373,13 @@ const INDEX_HTML = String.raw`<!doctype html>
     function renderWealth() {
       var w=state.wealth,groupItems=[{name:'الكاش والحسابات',value:w.groups.cash_bank},{name:'الذهب',value:w.groups.gold},{name:'العملات الأجنبية',value:w.groups.foreign_currency},{name:'الاستثمارات',value:w.groups.investment},{name:'أصول أخرى',value:w.groups.other}],chart=donutData(groupItems,'value','name');
       var r=w.rates,last=r.lastUpdated?new Date(r.lastUpdated).toLocaleString('ar-EG'):'لا يوجد'; var rateWarning=w.assets.some(function(a){return a.missingRate;})?'<div class="notice warn">بعض الأصول غير محسوبة لأن سعر التحويل غير متوفر. أدخل سعرًا يدويًا من الإعدادات.</div>':'';
-      var assets=w.assets.length?w.assets.map(function(a){var detail=a.assetType==='gold'?number(a.goldGrams)+' جم · عيار '+a.goldKarat:['cash','bank','foreign_currency'].includes(a.assetType)?number(a.amount)+' '+esc(a.currency):money(a.manualValueEgp);return '<div class="asset-card" style="opacity:'+(a.active?1:.55)+'"><div class="asset-info"><div><span class="badge '+(a.active?'on':'')+'">'+assetTypeName(a.assetType)+'</span></div><strong>'+esc(a.name)+'</strong><p>'+detail+(a.rateUsed?' · السعر '+number(a.rateUsed):'')+(a.notes?' · '+esc(a.notes):'')+'</p></div><div><div class="amount">'+money(a.valueEgp)+'</div><div class="actions"><button class="mini-action" data-toggle-asset="'+a.id+'">'+(a.active?'إيقاف':'تفعيل')+'</button><button class="mini-action" data-edit-asset="'+a.id+'">تعديل</button><button class="mini-action negative" data-delete-asset="'+a.id+'">حذف</button></div></div></div>';}).join(''):emptyBlock('◇','أضف أول أصل علشان تحسب إجمالي ثروتك.','إضافة أصل','empty-asset');
-      $('#wealth-root').innerHTML='<div class="card wealth-hero"><span>إجمالي ثروتي</span><strong>'+money(w.totalWealthEgp)+'</strong><div class="rates-line"><span>الدولار: '+(r.rates.USD_EGP?money(r.rates.USD_EGP):'غير متاح')+'</span><span>ذهب 24: '+(r.rates.GOLD_24_EGP_GRAM?money(r.rates.GOLD_24_EGP_GRAM):'غير متاح')+'/جم</span></div><div class="rates-line"><span>آخر تحديث: '+esc(last)+'</span><button class="ghost-btn small-btn" id="wealth-refresh-rates">تحديث</button></div></div>'+rateWarning+'<section class="section"><div class="section-head"><h3>توزيع الثروة</h3></div><div class="card chart-card"><div class="donut" style="background:'+chart.background+'"></div><div class="legend">'+chart.legend+'</div></div></section><section class="section"><div class="section-head"><h3>الأصول</h3><span class="badge">'+w.assets.length+' أصل</span></div><div class="asset-list">'+assets+'</div></section>';
+      var assets=w.assets.length?w.assets.map(function(a){var detail=a.assetType==='gold'?number(a.goldGrams)+' جم · عيار '+a.goldKarat:['cash','bank','foreign_currency'].includes(a.assetType)?number(a.amount)+' '+esc(a.currency):money(a.manualValueEgp);return '<div class="asset-card" style="opacity:'+(a.active?1:.55)+'"><div class="asset-info"><div><span class="badge '+(a.active?'on':'')+'">'+assetTypeName(a.assetType)+'</span></div><strong>'+esc(a.name)+'</strong><p>'+detail+(a.rateUsed?' · السعر '+number(a.rateUsed):'')+(a.notes?' · '+esc(a.notes):'')+'</p></div><div><div class="amount wealth-sensitive">'+money(a.valueEgp)+'</div><div class="actions"><button class="mini-action" data-toggle-asset="'+a.id+'">'+(a.active?'إيقاف':'تفعيل')+'</button><button class="mini-action" data-edit-asset="'+a.id+'">تعديل</button><button class="mini-action negative" data-delete-asset="'+a.id+'">حذف</button></div></div></div>';}).join(''):emptyBlock('◇','أضف أول أصل علشان تحسب إجمالي ثروتك.','إضافة أصل','empty-asset');
+      $('#wealth-root').innerHTML='<div class="card wealth-hero"><button class="icon-btn wealth-privacy-btn" id="wealth-privacy-toggle" aria-label="'+(state.wealthUnlocked?'إخفاء أرقام الثروة':'إظهار أرقام الثروة')+'" title="'+(state.wealthUnlocked?'إخفاء الأرقام':'إظهار الأرقام')+'">'+(state.wealthUnlocked?'🙈':'👁')+'</button><span>إجمالي ثروتي</span><strong class="wealth-sensitive">'+money(w.totalWealthEgp)+'</strong><div class="rates-line"><span class="wealth-sensitive">الدولار: '+(r.rates.USD_EGP?money(r.rates.USD_EGP):'غير متاح')+'</span><span class="wealth-sensitive">ذهب 24: '+(r.rates.GOLD_24_EGP_GRAM?money(r.rates.GOLD_24_EGP_GRAM):'غير متاح')+'/جم</span></div><div class="rates-line"><span class="wealth-sensitive">آخر تحديث: '+esc(last)+'</span><button class="ghost-btn small-btn" id="wealth-refresh-rates">تحديث</button></div></div>'+rateWarning+'<section class="section"><div class="section-head"><h3>توزيع الثروة</h3></div><div class="card chart-card"><div class="donut" style="background:'+chart.background+'"></div><div class="legend">'+chart.legend+'</div></div></section><section class="section"><div class="section-head"><h3>الأصول</h3><span class="badge">'+w.assets.length+' أصل</span></div><div class="asset-list">'+assets+'</div></section>';
+      $('#wealth-root').classList.toggle('wealth-locked',!state.wealthUnlocked);
+      $('#wealth-privacy-toggle').onclick=function(){if(state.wealthUnlocked){state.wealthUnlocked=false;renderWealth();toast('تم إخفاء أرقام الثروة.');}else{openWealthPin();}};
       $('#wealth-refresh-rates').onclick=function(){refreshRates(true);}; var empty=$('#empty-asset');if(empty)empty.onclick=function(){openAsset();}; bindAssetActions();
     }
+    function openWealthPin(){ $('#wealth-pin-input').value=''; openModal('wealth-pin-modal'); setTimeout(function(){$('#wealth-pin-input').focus();},100); }
     function assetPayload(asset) { return {name:asset.name,assetType:asset.assetType,amount:asset.amount,currency:asset.currency,goldKarat:asset.goldKarat,goldGrams:asset.goldGrams,manualValueEgp:asset.manualValueEgp,notes:asset.notes,active:asset.active}; }
     function bindAssetActions() {
       $$('[data-edit-asset]').forEach(function(el){el.onclick=function(){openAsset(state.wealth.assets.find(function(a){return a.id===Number(el.dataset.editAsset);}));};});
@@ -1376,6 +1419,7 @@ const INDEX_HTML = String.raw`<!doctype html>
     $('#delete-category-transactions').onclick=async function(){if($('#category-delete-word').value!=='حذف'){toast('اكتب حذف للتأكيد.','error');return;}loading(true);try{await api('/api/categories/'+state.categoryToDelete,{method:'DELETE',body:{mode:'delete-transactions',confirm:'حذف'}});toast('تم حذف البند ومصروفاته.');closeModal('category-delete-modal');await loadDashboard(false);renderBudgetEditor();}catch(error){toast(error.message,'error');}finally{loading(false);}};
 
     $('#asset-type').onchange=updateAssetFields;
+    $('#wealth-pin-form').onsubmit=async function(event){event.preventDefault();loading(true);try{var result=await api('/api/wealth/unlock',{method:'POST',body:{pin:$('#wealth-pin-input').value}});if(result.unlocked){state.wealthUnlocked=true;closeModal('wealth-pin-modal');renderWealth();toast('تم إظهار أرقام الثروة.');}}catch(error){toast(error.message,'error');$('#wealth-pin-input').select();}finally{loading(false);}};
     $('#asset-form').onsubmit=async function(event){event.preventDefault();var id=$('#asset-id').value,type=$('#asset-type').value,body={name:$('#asset-name').value,assetType:type,amount:$('#asset-amount').value,currency:$('#asset-currency').value,goldGrams:$('#asset-grams').value,goldKarat:$('#asset-karat').value,manualValueEgp:$('#asset-manual-value').value,notes:$('#asset-notes').value,active:$('#asset-active').checked};loading(true);try{await api('/api/wealth/assets'+(id?'/'+id:''),{method:id?'PUT':'POST',body:body});toast(id?'تم تعديل الأصل.':'تم إضافة الأصل.');closeModal('asset-modal');await loadWealth();}catch(error){toast(error.message,'error');}finally{loading(false);}};
 
     $('#theme-select').onchange=async function(){var choice=this.value;applyTheme(choice);try{await api('/api/settings',{method:'PUT',body:{theme:choice}});}catch(error){toast(error.message,'error');}};
@@ -1400,7 +1444,7 @@ app.get('/', (req, res) => {
 
 app.use((req, res) => res.status(404).json({ error: 'المسار غير موجود.' }));
 app.use((error, req, res, next) => {
-  console.error(`[${nowIso()}]`, error.stack || error);
+  if (!error.status || error.status >= 500) console.error(`[${nowIso()}]`, error.stack || error);
   res.status(error.status || 500).json({ error: error.status ? error.message : 'حدث خطأ غير متوقع.', details: error.details });
 });
 

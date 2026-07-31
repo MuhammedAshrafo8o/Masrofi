@@ -88,6 +88,13 @@ async function run() {
     assert.doesNotThrow(() => JSON.parse(fs.readFileSync(path.join(__dirname, 'manifest.json'), 'utf8')), 'PWA manifest should parse');
     assert.doesNotThrow(() => new Function(fs.readFileSync(path.join(__dirname, 'service-worker.js'), 'utf8')), 'Service worker should parse');
 
+    const wrongPin = await fetch(base + '/api/wealth/unlock', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ pin: '0000' })
+    });
+    assert.equal(wrongPin.status, 401, 'Wrong wealth PIN should be rejected');
+    const correctPin = await request('/api/wealth/unlock', { method: 'POST', body: { pin: process.env.WEALTH_PIN } });
+    assert.equal(correctPin.payload.unlocked, true, 'Correct wealth PIN should unlock the view');
+
     await request('/api/data', { method: 'DELETE', body: { confirm: 'حذف' } });
     await request('/api/months/2026-07/income', { method: 'PUT', body: { income: 15000 } });
 
