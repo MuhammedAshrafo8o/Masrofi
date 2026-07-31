@@ -1,0 +1,8 @@
+.env
+node_modules/
+finance.db
+finance.db-shm
+finance.db-wal
+backups/
+runtime.*.log
+file
