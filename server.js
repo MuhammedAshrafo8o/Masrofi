@@ -22,7 +22,12 @@ if (fs.existsSync(envPath)) {
 }
 
 const app = express();
-const PORT = Number(process.env.PORT) || 3100;
+const requestedPort = Number(process.env.PORT);
+const PORT = Number.isInteger(requestedPort) && requestedPort >= 0 && requestedPort <= 65535 ? requestedPort : 3100;
+// Hostinger requires listen() to be called immediately when this entry module loads.
+const server = app.listen(PORT, '0.0.0.0', () => {
+  console.log(`My Money Tracker is running on port ${server.address().port}`);
+});
 const DB_PATH = process.env.FINANCE_DB_PATH || path.join(__dirname, 'finance.db');
 const db = new Database(DB_PATH);
 
@@ -1447,11 +1452,5 @@ app.use((error, req, res, next) => {
   if (!error.status || error.status >= 500) console.error(`[${nowIso()}]`, error.stack || error);
   res.status(error.status || 500).json({ error: error.status ? error.message : 'حدث خطأ غير متوقع.', details: error.details });
 });
-
-// Hostinger loads the entry file as a module, so listening cannot be guarded by
-// `require.main === module`. Tests explicitly disable this automatic listener.
-const server = process.env.MONEY_TRACKER_DISABLE_LISTEN === 'true'
-  ? null
-  : app.listen(PORT, '0.0.0.0', () => console.log(`My Money Tracker is running on port ${PORT}`));
 
 module.exports = { app, db, server, dashboardData, wealthData, refreshRates };

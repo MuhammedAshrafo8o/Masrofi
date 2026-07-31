@@ -8,9 +8,9 @@ const path = require('node:path');
 
 process.env.FINANCE_DB_PATH = ':memory:';
 process.env.BACKUP_DIR = path.join(__dirname, '.test-backups');
-process.env.MONEY_TRACKER_DISABLE_LISTEN = 'true';
+process.env.PORT = '0';
 
-const { app, db, refreshRates } = require('./server');
+const { app, db, server, refreshRates } = require('./server');
 
 async function verifyHostingerStartup() {
   const probe = net.createServer();
@@ -25,8 +25,7 @@ async function verifyHostingerStartup() {
       env: {
         ...process.env,
         PORT: String(port),
-        FINANCE_DB_PATH: ':memory:',
-        MONEY_TRACKER_DISABLE_LISTEN: 'false'
+        FINANCE_DB_PATH: ':memory:'
       },
       stdio: ['ignore', 'pipe', 'pipe']
     });
@@ -62,8 +61,7 @@ async function verifyHostingerStartup() {
 }
 
 async function run() {
-  const server = app.listen(0);
-  await new Promise(resolve => server.once('listening', resolve));
+  if (!server.listening) await new Promise(resolve => server.once('listening', resolve));
   const base = `http://127.0.0.1:${server.address().port}`;
 
   async function request(url, options = {}) {
